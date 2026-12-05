@@ -198,7 +198,7 @@ func TestSequenceCannotBeRelabeled(t *testing.T) {
 
 func TestRejectTruncationAtEveryByte(t *testing.T) {
 	wire := encodeStream(t, []byte("payload"))
-	for cut := 0; cut < len(wire); cut++ {
+	for cut := range wire {
 		if _, err := decodeStream(t, wire[:cut], testKey); !errors.Is(err, io.ErrUnexpectedEOF) {
 			t.Fatalf("cut at byte %d: got %v; want unexpected EOF", cut, err)
 		}
