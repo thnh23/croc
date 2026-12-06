@@ -52,7 +52,7 @@ func TestT1_2_CertPinningAndComm1000Frames(t *testing.T) {
 		defer streamConn.Close()
 
 		c := comm.New(streamConn)
-		for i := 0; i < numFrames; i++ {
+		for range numFrames {
 			data, err := c.Receive()
 			if err != nil {
 				errCh <- err
@@ -79,7 +79,7 @@ func TestT1_2_CertPinningAndComm1000Frames(t *testing.T) {
 	defer clientConn.Close()
 
 	clientComm := comm.New(clientConn)
-	for i := 0; i < numFrames; i++ {
+	for i := range numFrames {
 		if err := clientComm.Send(expectedFrame); err != nil {
 			t.Fatalf("comm.Send failed at frame %d: %v", i, err)
 		}
@@ -149,7 +149,7 @@ func TestT1_4_NoGoroutineLeak(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	baseGoroutines := runtime.NumGoroutine()
 
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		ln, fp, err := Listen("127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("iter %d Listen failed: %v", i, err)
