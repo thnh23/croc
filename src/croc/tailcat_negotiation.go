@@ -212,6 +212,9 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
 
 func (c *Client) pakeFeatures() []string {
 	features := []string{sas.Feature, inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, bundle.Feature, bundle.NativeFeature}
+	if c.localQUICSupported() {
+		features = append(features, quicTransportFeature)
+	}
 	if !c.localTailcatSupported() {
 		return features
 	}
@@ -223,7 +226,7 @@ func (c *Client) pakeFeatures() []string {
 }
 
 func (c *Client) localTailcatSupported() bool {
-	if c.Options.Transport == TransportRelay || c.Options.OnlyLocal || !c.dataTransport().Available() {
+	if c.Options.Transport == TransportRelay || c.Options.Transport == TransportQUIC || c.Options.OnlyLocal || !c.dataTransport().Available() {
 		return false
 	}
 	if !c.Options.IsSender || c.Options.Transport == TransportDERP {

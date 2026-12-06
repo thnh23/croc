@@ -508,6 +508,12 @@ func TestTransportIsSendOnlyAndDefaultsToAuto(t *testing.T) {
 	if got != "derp" {
 		t.Fatalf("transport = %q, want derp", got)
 	}
+	if err := app.Run([]string{"croc", "send", "--transport", "quic"}); err != nil {
+		t.Fatalf("parse --transport quic: %v", err)
+	}
+	if got != "quic" {
+		t.Fatalf("transport = %q, want quic", got)
+	}
 	if !sendHasTransport {
 		t.Fatal("--transport is not registered on the send command")
 	}
@@ -531,7 +537,7 @@ func TestTransportRejectsInvalidValuesAndIncompatibleCLIOptions(t *testing.T) {
 		{
 			name: "invalid",
 			args: []string{"croc", "--ignore-stdin", "send", "--transport", "magic", "--text", "hello"},
-			want: `invalid transport "magic" (choose auto, derp, or relay)`,
+			want: `invalid transport "magic" (choose auto, derp, quic, or relay)`,
 		},
 		{
 			name: "local derp",

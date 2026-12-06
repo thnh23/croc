@@ -162,6 +162,7 @@ type TransportMode string
 const (
 	TransportAuto  TransportMode = "auto"
 	TransportDERP  TransportMode = "derp"
+	TransportQUIC  TransportMode = "quic"
 	TransportRelay TransportMode = "relay"
 )
 
@@ -173,10 +174,10 @@ func ParseTransportMode(value string) (TransportMode, error) {
 		mode = TransportAuto
 	}
 	switch mode {
-	case TransportAuto, TransportDERP, TransportRelay:
+	case TransportAuto, TransportDERP, TransportQUIC, TransportRelay:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("invalid transport %q (choose auto, derp, or relay)", value)
+		return "", fmt.Errorf("invalid transport %q (choose auto, derp, quic, or relay)", value)
 	}
 }
 
@@ -279,6 +280,7 @@ type Client struct {
 	peerImplicitTailcatReady   bool
 	incomingFileManifest       *incomingFileManifest
 	tailcat                    tailcatClientState
+	quic                       quicClientState
 	transportSelectionReceived bool
 	selectedDataTransport      atomic.Int32
 	senderRouteReady           chan struct{}
@@ -2902,6 +2904,7 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 	c.peerSAS = supportsFeature(m.Features, sas.Feature)
 	c.tailcat.peerCapable = supportsFeature(m.Features, tailcatFeature)
 	c.tailcat.peerRequired = supportsFeature(m.Features, tailcatRequiredFeature)
+	c.quic.peerCapable = supportsFeature(m.Features, quicTransportFeature)
 	c.peerInlineMetadata = supportsFeature(m.Features, inlinePeerMetadataFeature)
 	c.peerProgressiveHash = supportsFeature(m.Features, progressiveFileHashFeature)
 	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
@@ -3250,6 +3253,8 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		err = c.processTailcatOffer(m, attempt)
 	case message.TypeTailcatStatus:
 		err = c.processUnexpectedTailcatStatus(m)
+	case message.TypeQUICOffer:
+		err = c.processQUICOffer(m, attempt)
 	case message.TypeTransportSelect:
 		err = c.processTransportSelect(m, attempt)
 	case message.TypeExternalIP:
