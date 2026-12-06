@@ -104,7 +104,7 @@ func (c *Client) installRelayDataConnection(index int, connection *comm.Comm) bo
 	}
 	c.connectionsMu.Lock()
 	defer c.connectionsMu.Unlock()
-	if c.selectedDataTransport.Load() == selectedTransportTailcat {
+	if c.selectedDataTransport.Load() == selectedTransportTailcat || c.selectedDataTransport.Load() == selectedTransportQUIC {
 		connection.Close()
 		return false
 	}

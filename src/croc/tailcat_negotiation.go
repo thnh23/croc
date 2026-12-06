@@ -189,6 +189,12 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
 	if !c.Options.IsSender {
 		c.setReceiveStatus(receiveStatusOpeningTransferChannels)
 	}
+	if c.Options.IsSender && c.Options.Transport == TransportQUIC && c.quic.peerCapable {
+		return c.activateQUICSender(attempt)
+	}
+	if !c.Options.IsSender && c.quic.peerRequired && c.localQUICSupported() {
+		return nil
+	}
 	localTailcat := c.localTailcatSupported()
 	if !c.Options.IsSender && c.peerRequiresTailcat() && !localTailcat {
 		return fmt.Errorf("peer requires Tailcat, but Tailcat is disabled or unavailable locally")
@@ -214,6 +220,9 @@ func (c *Client) pakeFeatures() []string {
 	features := []string{sas.Feature, inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, bundle.Feature, bundle.NativeFeature}
 	if c.localQUICSupported() {
 		features = append(features, quicTransportFeature)
+		if c.Options.IsSender && c.Options.Transport == TransportQUIC {
+			features = append(features, quicRequiredFeature)
+		}
 	}
 	if !c.localTailcatSupported() {
 		return features
@@ -718,7 +727,7 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
 	if c.Options.IsSender {
 		return errors.New("sender rejected a transport selection from the receiver")
 	}
-	if !c.tailcat.peerCapable {
+	if !c.tailcat.peerCapable && !c.quic.peerCapable {
 		return errors.New("transport selection received without negotiated Tailcat support")
 	}
 	if c.transportSelectionReceived {
@@ -727,6 +736,8 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
 	c.transportSelectionReceived = true
 
 	switch TransportMode(m.Message) {
+	case TransportQUIC:
+		return c.selectQUICTransportReceiver(attempt)
 	case TransportDERP:
 		bundle, cancel := attempt.takeTailcatPending()
 		if bundle == nil && c.peerImplicitTailcatReady {
