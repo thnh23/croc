@@ -24,6 +24,7 @@ const (
 	quicRequiredFeature   = "quic-transport-required-v1"
 	selectedTransportQUIC = 3
 	quicSetupTimeout      = 15 * time.Second
+	quicFallbackTimeout   = 3 * time.Second
 	defaultQUICStreams    = 4
 )
 
@@ -171,6 +172,41 @@ func (c *Client) shouldUseQUIC() bool {
 	return c.localQUICSupported() && c.quic.peerCapable
 }
 
+func (c *Client) quicFallbackAllowed() bool {
+	if c.Options.IsSender {
+		return c.Options.Transport == TransportAuto
+	}
+	return !c.quic.peerRequired
+}
+
+func (c *Client) quicAttemptTimeout() time.Duration {
+	if c.quicFallbackTimeoutOverride > 0 {
+		return c.quicFallbackTimeoutOverride
+	}
+	if c.quicFallbackAllowed() {
+		return quicFallbackTimeout
+	}
+	return quicSetupTimeout
+}
+
+func (c *Client) quicSelectionReason() string {
+	if c.Options.Transport == TransportAuto {
+		return "auto mode prioritized QUIC"
+	}
+	return "explicit --transport quic"
+}
+
+func (c *Client) selectRelayAfterQUICFailure(stage string, err error, attempt *transferAttemptState) error {
+	log.Debugf("transport selected: relay (reason: QUIC %s failed: %v)", stage, err)
+	if sendErr := message.Send(c.connection(0), c.Key, message.Message{
+		Type:    message.TypeTransportSelect,
+		Message: string(TransportRelay),
+	}); sendErr != nil {
+		return fmt.Errorf("quic fallback transport select: %w", sendErr)
+	}
+	return c.activateRelayDataChannels(attempt)
+}
+
 func (c *Client) closeQUICSession() {
 	c.quic.sessionMu.Lock()
 	sess := c.quic.session
@@ -284,6 +320,9 @@ func (c *Client) installQUICSession(session *quictransport.Session, listener *qu
 func (c *Client) activateQUICSender(attempt *transferAttemptState) error {
 	ln, fingerprint, err := quictransport.Listen(":0")
 	if err != nil {
+		if c.quicFallbackAllowed() {
+			return c.selectRelayAfterQUICFailure("listen", err, attempt)
+		}
 		return fmt.Errorf("quic listen: %w", err)
 	}
 	addrs := quicOfferAddrs(ln.Addr(), c.ExternalIP)
@@ -293,7 +332,7 @@ func (c *Client) activateQUICSender(attempt *transferAttemptState) error {
 		return err
 	}
 
-	setupCtx, cancel := context.WithTimeout(c.stop.ctx, quicSetupTimeout)
+	setupCtx, cancel := context.WithTimeout(c.stop.ctx, c.quicAttemptTimeout())
 	defer cancel()
 
 	winCh := make(chan *quictransport.Session, 1)
@@ -340,9 +379,15 @@ func (c *Client) activateQUICSender(attempt *transferAttemptState) error {
 	case sess = <-winCh:
 	case acceptErr := <-acceptErrCh:
 		_ = ln.Close()
+		if c.quicFallbackAllowed() {
+			return c.selectRelayAfterQUICFailure("accept", acceptErr, attempt)
+		}
 		return fmt.Errorf("quic accept: %w", acceptErr)
 	case <-setupCtx.Done():
 		_ = ln.Close()
+		if c.quicFallbackAllowed() && c.stop.ctx.Err() == nil {
+			return c.selectRelayAfterQUICFailure("handshake timeout", setupCtx.Err(), attempt)
+		}
 		return fmt.Errorf("quic accept: %w", setupCtx.Err())
 	}
 
@@ -353,6 +398,9 @@ func (c *Client) activateQUICSender(attempt *transferAttemptState) error {
 			closeNetConns(conns)
 			_ = sess.Close()
 			_ = ln.Close()
+			if c.quicFallbackAllowed() {
+				return c.selectRelayAfterQUICFailure("open stream", err, attempt)
+			}
 			return fmt.Errorf("quic open stream %d: %w", i, err)
 		}
 		// Materialize the QUIC stream on the wire immediately so the receiver's
@@ -362,6 +410,9 @@ func (c *Client) activateQUICSender(attempt *transferAttemptState) error {
 			closeNetConns(conns)
 			_ = sess.Close()
 			_ = ln.Close()
+			if c.quicFallbackAllowed() {
+				return c.selectRelayAfterQUICFailure("prime stream", err, attempt)
+			}
 			return fmt.Errorf("quic prime stream %d: %w", i, err)
 		}
 		conns = append(conns, st)
@@ -377,7 +428,7 @@ func (c *Client) activateQUICSender(attempt *transferAttemptState) error {
 		return err
 	}
 
-	log.Debugf("selected QUIC data transport (%d streams)", len(conns))
+	log.Debugf("transport selected: quic (reason: %s, streams=%d)", c.quicSelectionReason(), len(conns))
 	if err := c.installQUICSession(sess, ln, conns, attempt); err != nil {
 		return err
 	}
@@ -415,15 +466,20 @@ func (c *Client) processQUICOffer(m message.Message, attempt *transferAttemptSta
 		streamCount = c.quicStreamCount()
 	}
 	dialCtx, cancel := attempt.beginQUICDial(c.stop.ctx)
+	dialFn := c.quicDial
+	if dialFn == nil {
+		dialFn = quictransport.Dial
+	}
+	dialTimeout := c.quicAttemptTimeout()
 	go func() {
 		defer cancel()
-		sess, err := quictransport.Dial(dialCtx, offer.Addrs, offer.Fingerprint, quictransport.DefaultDialTimeout)
+		sess, err := dialFn(dialCtx, offer.Addrs, offer.Fingerprint, dialTimeout)
 		if err != nil {
 			log.Debugf("quic dial failed: %v", err)
 			attempt.finishQUICDial(quicPendingResult{err: fmt.Errorf("quic dial: %w", err)})
 			return
 		}
-		acceptCtx, acceptCancel := context.WithTimeout(dialCtx, quicSetupTimeout)
+		acceptCtx, acceptCancel := context.WithTimeout(dialCtx, dialTimeout)
 		defer acceptCancel()
 		hello, err := sess.OpenStream(acceptCtx)
 		if err != nil {
@@ -476,7 +532,7 @@ func (c *Client) selectQUICTransportReceiver(attempt *transferAttemptState) erro
 	if res.err != nil {
 		return res.err
 	}
-	log.Debugf("selected QUIC data transport (%d streams)", len(res.conns))
+	log.Debugf("transport selected: quic (reason: peer selected QUIC, streams=%d)", len(res.conns))
 	if err := c.installQUICSession(res.session, nil, res.conns, attempt); err != nil {
 		return err
 	}

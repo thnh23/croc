@@ -44,6 +44,7 @@ import (
 	"github.com/schollz/croc/v11/src/message"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/pakekey"
+	"github.com/schollz/croc/v11/src/quictransport"
 	"github.com/schollz/croc/v11/src/receivefs"
 	"github.com/schollz/croc/v11/src/redact"
 	"github.com/schollz/croc/v11/src/sas"
@@ -279,9 +280,11 @@ type Client struct {
 	peerStagedTransport        bool
 	peerImplicitTailcatReady   bool
 	incomingFileManifest       *incomingFileManifest
-	tailcat                    tailcatClientState
-	quic                       quicClientState
-	transportSelectionReceived bool
+	tailcat                     tailcatClientState
+	quic                        quicClientState
+	quicFallbackTimeoutOverride time.Duration
+	quicDial                    func(context.Context, []string, string, time.Duration) (*quictransport.Session, error)
+	transportSelectionReceived  bool
 	selectedDataTransport      atomic.Int32
 	senderRouteReady           chan struct{}
 	filesReady                 chan struct{}

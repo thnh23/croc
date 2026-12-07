@@ -1,14 +1,20 @@
 package croc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/message"
+	"github.com/schollz/croc/v11/src/quictransport"
 )
 
 func TestParseTransportModeQUIC(t *testing.T) {
@@ -176,5 +182,208 @@ func TestQUICOfferRequiresPAKEEncryption(t *testing.T) {
 	// Duplicate offer must be rejected.
 	if _, err := receiver.processMessage(frame, nil); err == nil {
 		t.Fatal("processMessage() accepted duplicate TypeQUICOffer")
+	}
+}
+
+func TestQUICFallbackTimeoutIs3Seconds(t *testing.T) {
+	if quicFallbackTimeout != 3*time.Second {
+		t.Fatalf("quicFallbackTimeout = %v, want 3s", quicFallbackTimeout)
+	}
+	autoSender := &Client{Options: Options{IsSender: true, Transport: TransportAuto}}
+	if !autoSender.quicFallbackAllowed() || autoSender.quicAttemptTimeout() != 3*time.Second {
+		t.Fatalf("autoSender fallback=%v timeout=%v, want true, 3s", autoSender.quicFallbackAllowed(), autoSender.quicAttemptTimeout())
+	}
+	strictSender := &Client{Options: Options{IsSender: true, Transport: TransportQUIC}}
+	if strictSender.quicFallbackAllowed() {
+		t.Fatal("strict TransportQUIC sender should not allow silent relay fallback")
+	}
+}
+
+func TestQUICAutoPrioritizesQUIC(t *testing.T) {
+	relay := startTestRelay(t, 4)
+	testDir := t.TempDir()
+	srcDir := filepath.Join(testDir, "src")
+	dstDir := filepath.Join(testDir, "dst")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("auto-mode-prioritizes-quic-payload")
+	srcFile := filepath.Join(srcDir, "auto-quic.txt")
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const secret = "auto-quic-priority"
+	sender, err := newTestClient(Options{
+		IsSender:      true,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPorts:    append([]string(nil), relay.allPorts...),
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		Transport:     TransportAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := newTestClient(Options{
+		IsSender:      false,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		OutDir:        dstDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+	go func() {
+		defer wg.Done()
+		filesInfo, emptyFolders, totalNumberFolders, errGet := GetFilesInfo([]string{srcFile}, false, false, nil)
+		if errGet != nil {
+			errCh <- errGet
+			return
+		}
+		if err := sender.Send(filesInfo, emptyFolders, totalNumberFolders); err != nil {
+			errCh <- err
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		if err := receiver.Receive(); err != nil {
+			errCh <- err
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	if got := sender.selectedDataTransport.Load(); got != selectedTransportQUIC {
+		t.Fatalf("sender selectedDataTransport = %d, want %d (QUIC)", got, selectedTransportQUIC)
+	}
+	if got := receiver.selectedDataTransport.Load(); got != selectedTransportQUIC {
+		t.Fatalf("receiver selectedDataTransport = %d, want %d (QUIC)", got, selectedTransportQUIC)
+	}
+	got, err := os.ReadFile(filepath.Join(dstDir, "auto-quic.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("received = %q, want %q", got, payload)
+	}
+}
+
+func TestQUICFallbackToRelayWhenUDPBlocked(t *testing.T) {
+	relay := startTestRelay(t, 4)
+	testDir := t.TempDir()
+	srcDir := filepath.Join(testDir, "src")
+	dstDir := filepath.Join(testDir, "dst")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("udp-blocked-relay-fallback-payload")
+	srcFile := filepath.Join(srcDir, "fallback.txt")
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const secret = "udp-blocked-fallback"
+	sender, err := newTestClient(Options{
+		IsSender:      true,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPorts:    append([]string(nil), relay.allPorts...),
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		Transport:     TransportAuto,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sender.quicFallbackTimeoutOverride = 150 * time.Millisecond
+
+	receiver, err := newTestClient(Options{
+		IsSender:      false,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		OutDir:        dstDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.quicDial = func(ctx context.Context, _ []string, _ string, _ time.Duration) (*quictransport.Session, error) {
+		return nil, context.DeadlineExceeded
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+	go func() {
+		defer wg.Done()
+		filesInfo, emptyFolders, totalNumberFolders, errGet := GetFilesInfo([]string{srcFile}, false, false, nil)
+		if errGet != nil {
+			errCh <- errGet
+			return
+		}
+		if err := sender.Send(filesInfo, emptyFolders, totalNumberFolders); err != nil {
+			errCh <- err
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		if err := receiver.Receive(); err != nil {
+			errCh <- err
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	if got := sender.selectedDataTransport.Load(); got != selectedTransportRelay {
+		t.Fatalf("sender selectedDataTransport = %d, want %d (relay)", got, selectedTransportRelay)
+	}
+	if got := receiver.selectedDataTransport.Load(); got != selectedTransportRelay {
+		t.Fatalf("receiver selectedDataTransport = %d, want %d (relay)", got, selectedTransportRelay)
+	}
+	got, err := os.ReadFile(filepath.Join(dstDir, "fallback.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("received = %q, want %q", got, payload)
 	}
 }

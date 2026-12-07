@@ -189,11 +189,14 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
 	if !c.Options.IsSender {
 		c.setReceiveStatus(receiveStatusOpeningTransferChannels)
 	}
-	if c.Options.IsSender && c.Options.Transport == TransportQUIC && c.quic.peerCapable {
+	if c.Options.IsSender && c.shouldUseQUIC() {
 		return c.activateQUICSender(attempt)
 	}
-	if !c.Options.IsSender && c.quic.peerRequired && c.localQUICSupported() {
+	if !c.Options.IsSender && c.shouldUseQUIC() {
 		return nil
+	}
+	if c.Options.IsSender && (c.Options.Transport == TransportAuto || c.Options.Transport == TransportQUIC) && !c.quic.peerCapable {
+		log.Debug("transport selected: relay (reason: peer does not support quic-transport-v1)")
 	}
 	localTailcat := c.localTailcatSupported()
 	if !c.Options.IsSender && c.peerRequiresTailcat() && !localTailcat {
@@ -762,10 +765,15 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
 		}
 		return c.finishDataTransportActivation()
 	case TransportRelay:
+		if c.quic.peerCapable && !c.quic.peerRequired {
+			log.Debug("transport selected: relay (reason: sender fell back from QUIC)")
+			attempt.closeQUICPending()
+			return c.activateRelayDataChannels(attempt)
+		}
 		if !c.tailcatFallbackAllowed() {
 			return errors.New("peer selected relay when Tailcat fallback is not allowed")
 		}
-		log.Debug("selected croc relay data transport after Tailcat fallback")
+		log.Debug("transport selected: relay (reason: Tailcat fallback)")
 		if c.peerStagedTransport && c.relayStandbyIsReady() {
 			return c.commitStagedRelayReceiver(attempt)
 		}
