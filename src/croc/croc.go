@@ -44,6 +44,7 @@ import (
 	"github.com/schollz/croc/v11/src/message"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/pakekey"
+	"github.com/schollz/croc/v11/src/quictransport"
 	"github.com/schollz/croc/v11/src/receivefs"
 	"github.com/schollz/croc/v11/src/redact"
 	"github.com/schollz/croc/v11/src/sas"
@@ -162,6 +163,7 @@ type TransportMode string
 const (
 	TransportAuto  TransportMode = "auto"
 	TransportDERP  TransportMode = "derp"
+	TransportQUIC  TransportMode = "quic"
 	TransportRelay TransportMode = "relay"
 )
 
@@ -173,10 +175,10 @@ func ParseTransportMode(value string) (TransportMode, error) {
 		mode = TransportAuto
 	}
 	switch mode {
-	case TransportAuto, TransportDERP, TransportRelay:
+	case TransportAuto, TransportDERP, TransportQUIC, TransportRelay:
 		return mode, nil
 	default:
-		return "", fmt.Errorf("invalid transport %q (choose auto, derp, or relay)", value)
+		return "", fmt.Errorf("invalid transport %q (choose auto, derp, quic, or relay)", value)
 	}
 }
 
@@ -278,8 +280,11 @@ type Client struct {
 	peerStagedTransport        bool
 	peerImplicitTailcatReady   bool
 	incomingFileManifest       *incomingFileManifest
-	tailcat                    tailcatClientState
-	transportSelectionReceived bool
+	tailcat                     tailcatClientState
+	quic                        quicClientState
+	quicFallbackTimeoutOverride time.Duration
+	quicDial                    func(context.Context, []string, string, time.Duration) (*quictransport.Session, error)
+	transportSelectionReceived  bool
 	selectedDataTransport      atomic.Int32
 	senderRouteReady           chan struct{}
 	filesReady                 chan struct{}
@@ -587,6 +592,7 @@ type transferAttemptState struct {
 	control        *comm.Comm
 	once           sync.Once
 	tailcat        tailcatAttemptState
+	quic           quicAttemptState
 }
 
 func (a *transferAttemptState) report(err error) {
@@ -766,6 +772,7 @@ func (c *Client) closeAttempt() {
 		}
 	}
 	c.closeTailcatBundle()
+	c.closeQUICSession()
 	c.receiveMutex.Lock()
 	if c.CurrentFile != nil && !c.CurrentFileIsClosed {
 		if err := c.CurrentFile.Close(); err != nil {
@@ -814,12 +821,17 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.tailcat.peerCapable = false
 	c.tailcat.peerRequired = false
 	c.tailcat.offerReceived = false
+	c.quic.peerCapable = false
+	c.quic.peerRequired = false
+	c.quic.offerReceived = false
+	c.quic.offer = message.QUICOffer{}
 	c.transportSelectionReceived = false
 	c.selectedDataTransport.Store(selectedTransportUnset)
 	c.relayStandbyMu.Lock()
 	c.relayStandbyReady = false
 	c.relayStandbyMu.Unlock()
 	c.tailcat.terminal.Store(false)
+	c.quic.terminal.Store(false)
 	c.CurrentFileChunkRanges = nil
 	c.CurrentFileChunkCount = 0
 	c.TotalSent = 0
@@ -1874,6 +1886,7 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 	go c.stop.done()
 	defer c.stop.Cancel()
 	defer c.closeTailcatBundle()
+	defer c.closeQUICSession()
 	var skipped int
 	warningContext := c.symlinkWarningContext(c.clientContext())
 	filesInfo, skipped, err = prepareSendSymlinks(warningContext, filesInfo)
@@ -2121,6 +2134,7 @@ func (c *Client) Receive() (err error) {
 	go c.stop.done()
 	defer c.stop.Cancel()
 	defer c.closeTailcatBundle()
+	defer c.closeQUICSession()
 	defer c.clearReceiveStatus()
 	if _, err = c.receiveFilesystem(); err != nil {
 		return err
@@ -2869,6 +2883,7 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 			state.FileTransferred = true
 		})
 		c.tailcat.terminal.Store(true)
+		c.quic.terminal.Store(true)
 		c.markTransferStarted()
 		errStopTransfer := message.Send(c.connection(0), c.Key, message.Message{
 			Type: message.TypeFinished,
@@ -2904,6 +2919,8 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 	c.peerSAS = supportsFeature(m.Features, sas.Feature)
 	c.tailcat.peerCapable = supportsFeature(m.Features, tailcatFeature)
 	c.tailcat.peerRequired = supportsFeature(m.Features, tailcatRequiredFeature)
+	c.quic.peerCapable = supportsFeature(m.Features, quicTransportFeature)
+	c.quic.peerRequired = supportsFeature(m.Features, quicRequiredFeature)
 	c.peerInlineMetadata = supportsFeature(m.Features, inlinePeerMetadataFeature)
 	c.peerProgressiveHash = supportsFeature(m.Features, progressiveFileHashFeature)
 	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
@@ -3237,6 +3254,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		done = true
 		c.updateLifecycle(func(state *transferLifecycle) { state.Successful = true })
 		c.tailcat.terminal.Store(true)
+		c.quic.terminal.Store(true)
 		return
 	case message.TypePAKE:
 		err = c.processMessagePake(m, attempt)
@@ -3252,6 +3270,8 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		err = c.processTailcatOffer(m, attempt)
 	case message.TypeTailcatStatus:
 		err = c.processUnexpectedTailcatStatus(m)
+	case message.TypeQUICOffer:
+		err = c.processQUICOffer(m, attempt)
 	case message.TypeTransportSelect:
 		err = c.processTransportSelect(m, attempt)
 	case message.TypeExternalIP:
@@ -3493,6 +3513,7 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		}
 		c.updateLifecycle(func(state *transferLifecycle) { state.Successful = true })
 		c.tailcat.terminal.Store(true)
+		c.quic.terminal.Store(true)
 		c.FilesHasFinished[c.FilesToTransferCurrentNum] = struct{}{}
 		return
 	}
@@ -3843,6 +3864,9 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 		data, err := dataConn.ReceiveInto(receiveBuffer)
 		if err != nil {
 			if c.selectedDataTransport.Load() == selectedTransportTailcat && c.tailcat.terminal.Load() && tailcattransport.IsExpectedClose(err) {
+				return
+			}
+			if c.selectedDataTransport.Load() == selectedTransportQUIC && c.quic.terminal.Load() {
 				return
 			}
 			if c.ctxErr() == nil {

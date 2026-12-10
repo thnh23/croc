@@ -127,7 +127,7 @@ func TestSASRejectsInvalidMessages(t *testing.T) {
 
 func TestSASGateRejectsTransferFrames(t *testing.T) {
 	c := &Client{Key: make([]byte, 32)}
-	for _, kind := range []message.Type{message.TypeFileInfo, message.TypeRecipientReady, message.TypeTailcatOffer, message.TypeFinished, message.TypeExternalIP} {
+	for _, kind := range []message.Type{message.TypeFileInfo, message.TypeRecipientReady, message.TypeTailcatOffer, message.TypeQUICOffer, message.TypeFinished, message.TypeExternalIP} {
 		payload, err := message.Encode(c.Key, message.Message{Type: kind})
 		if err != nil {
 			t.Fatal(err)

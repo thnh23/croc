@@ -3381,3 +3381,208 @@ func TestRunCtx(t *testing.T) {
 		t.Fatal("Test timeout after 5 seconds")
 	}
 }
+
+func TestQUICFileTransfer(t *testing.T) {
+	relay := startTestRelay(t, 4)
+	testDir := t.TempDir()
+	sourceDir := filepath.Join(testDir, "source")
+	receiveDir := filepath.Join(testDir, "receive")
+	if err := os.MkdirAll(sourceDir, 0o755); err != nil {
+		t.Fatalf("mkdir source: %v", err)
+	}
+	if err := os.MkdirAll(receiveDir, 0o755); err != nil {
+		t.Fatalf("mkdir receive: %v", err)
+	}
+
+	payload := make([]byte, 256*1024)
+	for i := range payload {
+		payload[i] = byte((i*31 + 7) & 0xff)
+	}
+	srcFile := filepath.Join(sourceDir, "quic-sample.bin")
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatalf("write source file: %v", err)
+	}
+
+	const secret = "quic-file-transfer-test"
+	sender, err := newTestClient(Options{
+		IsSender:      true,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPorts:    append([]string(nil), relay.allPorts...),
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		Transport:     TransportQUIC,
+	})
+	if err != nil {
+		t.Fatalf("new sender: %v", err)
+	}
+	receiver, err := newTestClient(Options{
+		IsSender:      false,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		OutDir:        receiveDir,
+	})
+	if err != nil {
+		t.Fatalf("new receiver: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+	go func() {
+		defer wg.Done()
+		filesInfo, emptyFolders, totalNumberFolders, errGet := GetFilesInfo([]string{srcFile}, false, false, nil)
+		if errGet != nil {
+			errCh <- fmt.Errorf("GetFilesInfo: %w", errGet)
+			return
+		}
+		if err := sender.Send(filesInfo, emptyFolders, totalNumberFolders); err != nil {
+			errCh <- fmt.Errorf("Send: %w", err)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		if err := receiver.Receive(); err != nil {
+			errCh <- fmt.Errorf("Receive: %w", err)
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	if got := sender.selectedDataTransport.Load(); got != selectedTransportQUIC {
+		t.Fatalf("sender selectedDataTransport = %d, want %d (QUIC)", got, selectedTransportQUIC)
+	}
+	if got := receiver.selectedDataTransport.Load(); got != selectedTransportQUIC {
+		t.Fatalf("receiver selectedDataTransport = %d, want %d (QUIC)", got, selectedTransportQUIC)
+	}
+
+	gotBytes, err := os.ReadFile(filepath.Join(receiveDir, "quic-sample.bin"))
+	if err != nil {
+		t.Fatalf("read received file: %v", err)
+	}
+	if !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("received bytes mismatch (len=%d, want=%d)", len(gotBytes), len(payload))
+	}
+}
+
+func TestQUICFolderManySmallFilesTransfer(t *testing.T) {
+	relay := startTestRelay(t, 4)
+	testDir := t.TempDir()
+	sourceFolder := filepath.Join(testDir, "bundle-src")
+	receiveDir := filepath.Join(testDir, "receive")
+	if err := os.MkdirAll(filepath.Join(sourceFolder, "sub"), 0o755); err != nil {
+		t.Fatalf("mkdir source: %v", err)
+	}
+	if err := os.MkdirAll(receiveDir, 0o755); err != nil {
+		t.Fatalf("mkdir receive: %v", err)
+	}
+
+	expected := make(map[string][]byte)
+	for i := 0; i < 25; i++ {
+		rel := fmt.Sprintf("file-%02d.txt", i)
+		if i%3 == 0 {
+			rel = filepath.Join("sub", fmt.Sprintf("nested-%02d.txt", i))
+		}
+		content := []byte(fmt.Sprintf("small-file-payload-%d-%s", i, strings.Repeat("a", i*17)))
+		if i == 0 {
+			content = nil
+		}
+		fullPath := filepath.Join(sourceFolder, rel)
+		if err := os.WriteFile(fullPath, content, 0o644); err != nil {
+			t.Fatalf("write %s: %v", fullPath, err)
+		}
+		expected[rel] = content
+	}
+
+	const secret = "quic-folder-small-files"
+	sender, err := newTestClient(Options{
+		IsSender:      true,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPorts:    append([]string(nil), relay.allPorts...),
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		Transport:     TransportQUIC,
+	})
+	if err != nil {
+		t.Fatalf("new sender: %v", err)
+	}
+	receiver, err := newTestClient(Options{
+		IsSender:      false,
+		SharedSecret:  secret,
+		Debug:         true,
+		RelayAddress:  relay.address,
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  true,
+		Curve:         "p256",
+		Overwrite:     true,
+		OutDir:        receiveDir,
+	})
+	if err != nil {
+		t.Fatalf("new receiver: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	errCh := make(chan error, 2)
+	go func() {
+		defer wg.Done()
+		filesInfo, emptyFolders, totalNumberFolders, errGet := GetFilesInfo([]string{sourceFolder}, false, false, nil)
+		if errGet != nil {
+			errCh <- fmt.Errorf("GetFilesInfo: %w", errGet)
+			return
+		}
+		if err := sender.Send(filesInfo, emptyFolders, totalNumberFolders); err != nil {
+			errCh <- fmt.Errorf("Send: %w", err)
+		}
+	}()
+	time.Sleep(100 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		if err := receiver.Receive(); err != nil {
+			errCh <- fmt.Errorf("Receive: %w", err)
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+
+	if got := sender.selectedDataTransport.Load(); got != selectedTransportQUIC {
+		t.Fatalf("sender selectedDataTransport = %d, want %d (QUIC)", got, selectedTransportQUIC)
+	}
+	if got := receiver.selectedDataTransport.Load(); got != selectedTransportQUIC {
+		t.Fatalf("receiver selectedDataTransport = %d, want %d (QUIC)", got, selectedTransportQUIC)
+	}
+
+	for rel, want := range expected {
+		gotPath := filepath.Join(receiveDir, "bundle-src", rel)
+		got, err := os.ReadFile(gotPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", gotPath, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("file %s mismatch", rel)
+		}
+	}
+}
