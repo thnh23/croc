@@ -222,6 +222,10 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
 func (c *Client) pakeFeatures() []string {
 	features := []string{sas.Feature, inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, bundle.Feature, bundle.NativeFeature}
 	features = append(features, liveStreamFeature)
+	features = append(features, playbackFeature)
+	if c.Options.Play {
+		features = append(features, playbackRequiredFeature)
+	}
 	if c.Options.Streaming {
 		features = append(features, liveStreamRequiredFeature)
 	}

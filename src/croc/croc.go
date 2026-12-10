@@ -140,6 +140,8 @@ type Options struct {
 	// Streaming selects the live stdin/stdout protocol used by SendStream and
 	// ReceiveStream. Live transfers do not use file preparation or reconnect.
 	Streaming bool `json:"-"`
+	// Play receives a fresh file and exposes completed chunks over loopback HTTP.
+	Play bool `json:"-"`
 
 	// OutDir is the folder a receive writes into; empty means the working
 	// directory. Receive opens it once and resolves every receive read and
@@ -286,6 +288,11 @@ type Client struct {
 	tailcat                     tailcatClientState
 	quic                        quicClientState
 	live                        *liveStreamState
+	play                        *playbackState
+	peerPlayback                bool
+	peerRequiresPlayback        bool
+	playbackID                  []byte
+	playbackSequence            uint64
 	quicFallbackTimeoutOverride time.Duration
 	quicDial                    func(context.Context, []string, string, time.Duration) (*quictransport.Session, error)
 	transportSelectionReceived  bool
@@ -390,6 +397,7 @@ type RemoteFileRequest struct {
 	ExternalIP                string `json:",omitempty"`
 	ReconnectVersion          int
 	Features                  []string `json:",omitempty"`
+	PlaybackID                []byte   `json:",omitempty"`
 }
 
 // SenderInfo lists the files to be transferred
@@ -465,6 +473,13 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	if !c.Options.IsSender && c.Options.Transport != TransportAuto {
 		return nil, errors.New("transport selection is sender-only")
 	}
+	if c.Options.Play {
+		if c.Options.IsSender || c.Options.Streaming || c.Options.Stdout || c.Options.SendingText || c.Options.ZipFolder || c.Options.OnlyLocal || c.Options.Ask {
+			return nil, errors.New("--play requires a regular file receiver; stdout, stream, text, zip, ask and local modes are incompatible")
+		}
+		c.Options.DisableLocal = true
+		c.Options.DisableClipboard = true
+	}
 	if c.Options.Streaming {
 		if c.Options.Transport == TransportDERP || c.Options.OnlyLocal || c.Options.Ask || c.Options.SendingText || c.Options.ZipFolder || c.Options.ShowQrCode {
 			return nil, errors.New("live streaming supports auto, quic or relay; file, --ask, --local, --qrcode and derp modes are not supported")
@@ -492,7 +507,7 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	}
 
 	// redirect stderr to null if quiet mode is enabled
-	if c.Options.Quiet && !c.Options.Streaming {
+	if c.Options.Quiet && !c.Options.Streaming && !c.Options.Play {
 		devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 		if err == nil {
 			os.Stderr = devNull
@@ -507,7 +522,7 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	c.pakePassphrase = codeComponents.PAKEPassphrase
 	c.baseRoomName = c.Options.RoomName
 	c.reconnectVersion = ReconnectVersion
-	if c.Options.Streaming {
+	if c.Options.Streaming || c.Options.Play {
 		c.reconnectVersion = 0
 	}
 
@@ -770,7 +785,7 @@ func (c *Client) waitForExternalIP() {
 }
 
 func (c *Client) canRetryTransfer(err error, attempt int) bool {
-	if c.Options.Streaming {
+	if c.Options.Streaming || c.Options.Play || c.peerRequiresPlayback {
 		return false
 	}
 	if err == nil || c.lifecycleSnapshot().Successful || c.sasPending {
@@ -843,6 +858,10 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.peerChunkedFileInfo = false
 	c.peerStagedTransport = false
 	c.peerImplicitTailcatReady = false
+	c.peerPlayback = false
+	c.peerRequiresPlayback = false
+	c.playbackID = nil
+	c.playbackSequence = 0
 	c.retainCompletedReceiveIdentities()
 	c.bundles = bundleClientState{}
 	c.receiveChoices = nil
@@ -2174,6 +2193,9 @@ func (c *Client) discoverReceivePeers() (discoveries []peerdiscovery.Discovered)
 // Receive will receive a file
 func (c *Client) Receive() (err error) {
 	defer func() { err = c.redactError(err) }()
+	if c.Options.Play && c.play == nil {
+		return errors.New("use ReceiveAndPlay for a Play receiver")
+	}
 	if c.Options.Streaming && c.live == nil {
 		return errors.New("use ReceiveStream for a live transfer")
 	}
@@ -2545,6 +2567,17 @@ controlLoop:
 				break controlLoop
 			}
 			continue
+		case request := <-c.playbackPriorities():
+			if err = c.sendPlaybackPriority(request); err != nil {
+				break controlLoop
+			}
+			continue
+		case serverErr := <-c.playbackErrors():
+			if serverErr == nil {
+				serverErr = errors.New("playback HTTP server stopped")
+			}
+			err = serverErr
+			break controlLoop
 		case <-attempt.ctx.Done():
 			err = context.Cause(attempt.ctx)
 			break controlLoop
@@ -2752,6 +2785,9 @@ func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error
 }
 
 func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error) {
+	if err := c.validatePlaybackOffer(senderInfo); err != nil {
+		return true, err
+	}
 	if err := rejectLiveFileManifest(senderInfo); err != nil {
 		return true, err
 	}
@@ -2979,6 +3015,9 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 	}
 	c.peerSAS = supportsFeature(m.Features, sas.Feature)
 	if err := c.validateLivePeer(m.Features); err != nil {
+		return err
+	}
+	if err := c.validatePlaybackPeer(m.Features); err != nil {
 		return err
 	}
 	c.tailcat.peerCapable = supportsFeature(m.Features, tailcatFeature)
@@ -3323,11 +3362,16 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		if done || err != nil {
 			return done, err
 		}
+	case message.TypeChunkPriority:
+		err = c.processChunkPriority(m)
 	case message.TypeSASInit, message.TypeSASReveal, message.TypeSASResult:
 		err = c.processSASMessage(m, attempt)
 	case message.TypeBundleRequest, message.TypeBundleOffer, message.TypeBundleReady, message.TypeBundleDone, message.TypeBundleClosed:
 		err = bundleVisibleError(c.processBundleMessage(m, attempt))
 	case message.TypeFinished:
+		if c.Options.Play && (c.play == nil || !c.play.verified) {
+			return true, errors.New("finished before playback hash verification")
+		}
 		err = message.Send(c.connection(0), c.Key, message.Message{
 			Type: message.TypeFinished,
 		})
@@ -3393,6 +3437,9 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		}
 		if remoteFile.FilesToTransferCurrentNum < 0 || remoteFile.FilesToTransferCurrentNum >= len(c.FilesToTransfer) {
 			err = fmt.Errorf("invalid recipient file index %d", remoteFile.FilesToTransferCurrentNum)
+			return
+		}
+		if err = c.acceptPlaybackRequest(remoteFile); err != nil {
 			return
 		}
 		c.peerReconnectVersion = remoteFile.ReconnectVersion
@@ -3549,8 +3596,11 @@ func (c *Client) recipientInitializeFile() (err error) {
 	var truncate bool // default false
 	c.CurrentFileChunkRanges = []int64{}
 	if errOpen == nil {
-		stat, _ := c.CurrentFile.Stat()
-		truncate = stat.Size() != c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
+		stat, statErr := c.CurrentFile.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		truncate = c.Options.Play || stat.Size() != c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
 		if !truncate {
 			// recipient requests the file and chunks (if empty, then should receive all chunks)
 			// TODO: determine the missing chunks
@@ -3574,12 +3624,20 @@ func (c *Client) recipientInitializeFile() (err error) {
 		truncate = true
 	}
 	if truncate {
+		if c.Options.Play {
+			if err := c.CurrentFile.Truncate(0); err != nil {
+				return err
+			}
+		}
 		err := c.CurrentFile.Truncate(c.FilesToTransfer[c.FilesToTransferCurrentNum].Size)
 		if err != nil {
 			err = fmt.Errorf("could not truncate %s: %w", pathToFile, err)
 			log.Error(err)
 			return err
 		}
+	}
+	if err := c.preparePlaybackFile(pathToFile); err != nil {
+		return err
 	}
 	c.markFileWrittenByReceiver(c.FilesToTransferCurrentNum)
 	return
@@ -3625,6 +3683,7 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		ExternalIP:                externalIP,
 		ReconnectVersion:          c.reconnectVersion,
 		Features:                  []string{perFileCompressionFeature},
+		PlaybackID:                c.currentPlaybackID(),
 	})
 	c.CurrentFileChunkCount = utils.ChunkRangesCount(
 		c.CurrentFileChunkRanges,
@@ -4017,6 +4076,16 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			return
 		}
 		positionInt64 := int64(position)
+		if c.Options.Play {
+			if c.play == nil || c.play.source == nil {
+				attempt.report(errors.New("playback not initialized"))
+				return
+			}
+			if err = c.play.source.ValidateChunk(positionInt64, len(data)-8); err != nil {
+				attempt.report(err)
+				return
+			}
+		}
 
 		c.receiveMutex.Lock()
 		if c.CurrentFileIsClosed || c.CurrentFile == nil {
@@ -4043,20 +4112,44 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			return
 		}
 		receiveFile := c.CurrentFile
-		c.receiveMutex.Unlock()
+		if c.Options.Play && c.play.source.Available(positionInt64) {
+			c.receiveMutex.Unlock()
+			continue
+		}
+		if !c.Options.Play {
+			c.receiveMutex.Unlock()
+		}
 
 		// os.File supports concurrent WriteAt calls. Keep disk I/O outside the
-		// state lock so all relay connections can write in parallel.
+		// state lock for ordinary transfers. Playback serializes publication
+		// with writes so duplicate chunks cannot overwrite an available region.
 		_, err = receiveFile.WriteAt(data[8:], positionInt64)
 		if err != nil {
+			if c.Options.Play {
+				c.receiveMutex.Unlock()
+			}
 			attempt.report(err)
 			return
 		}
 
-		c.receiveMutex.Lock()
+		if !c.Options.Play {
+			c.receiveMutex.Lock()
+		}
 		if c.CurrentFileIsClosed || c.CurrentFile != receiveFile {
 			c.receiveMutex.Unlock()
 			return
+		}
+		if c.Options.Play {
+			fresh, markErr := c.play.source.Mark(positionInt64, len(data)-8)
+			if markErr != nil {
+				c.receiveMutex.Unlock()
+				attempt.report(markErr)
+				return
+			}
+			if !fresh {
+				c.receiveMutex.Unlock()
+				continue
+			}
 		}
 		c.TotalSent += int64(len(data[8:]))
 		c.TotalChunksTransferred++
@@ -4223,7 +4316,10 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 				return
 			}
 			if errRead == io.EOF {
-				break
+				// A short tail chunk can be requested before earlier chunks
+				// during playback. EOF ends this ReadAt, not the transfer;
+				// only an exhausted queue ends the worker.
+				continue
 			}
 			attempt.report(errRead)
 			return

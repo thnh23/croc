@@ -284,7 +284,7 @@ func (c *Client) acceptBundleManifest(info SenderInfo) error {
 }
 
 func (c *Client) bundleTransferEligible() bool {
-	return !c.Options.Stdout && !c.Options.SendingText && !c.Options.Ask && !c.Options.ZipFolder && c.Options.HashAlgorithm == defaultHashAlgorithm
+	return !c.Options.Play && !c.peerRequiresPlayback && !c.Options.Stdout && !c.Options.SendingText && !c.Options.Ask && !c.Options.ZipFolder && c.Options.HashAlgorithm == defaultHashAlgorithm
 }
 
 func (c *Client) bundleSessionEligible() bool {

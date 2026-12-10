@@ -2,19 +2,22 @@ package croc
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"sync"
 
 	"github.com/schollz/croc/v11/src/comm"
 	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/models"
+	"github.com/schollz/croc/v11/src/playback"
 	"github.com/schollz/croc/v11/src/utils"
 )
 
 // requestedChunkQueue assigns every requested file offset to exactly one
 // worker. Workers may join after transfer start without changing ownership of
 // chunks already claimed by another connection. Offsets are generated from the
-// chunk ranges as they are claimed, so the queue does not grow with the file.
+// chunk ranges as they are claimed. Only negotiated playback adds a bounded
+// bitmap and a small priority window.
 type requestedChunkQueue struct {
 	workers    sync.WaitGroup
 	compressed bool
@@ -27,6 +30,10 @@ type requestedChunkQueue struct {
 	completed  int
 	done       sync.Once
 	onDone     func()
+	priority   []int64
+	claimed    []uint64 // allocated only for negotiated whole-file playback
+	fileSize   int64
+	chunkSize  int64
 }
 
 func newRequestedChunkQueue(ranges []int64, fileSize, chunkSize int64, onDone func()) *requestedChunkQueue {
@@ -49,15 +56,61 @@ func newRequestedChunkQueue(ranges []int64, fileSize, chunkSize int64, onDone fu
 func (q *requestedChunkQueue) claim() (int64, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	for len(q.priority) > 0 {
+		offset := q.priority[0]
+		q.priority = q.priority[1:]
+		if q.claimOffset(offset) {
+			return offset, true
+		}
+	}
 	for ; q.next+1 < len(q.ranges); q.next += 2 {
-		if q.step < q.ranges[q.next+1] {
+		for q.step < q.ranges[q.next+1] {
 			offset := q.ranges[q.next] + q.step*q.ranges[0]
 			q.step++
-			return offset, true
+			if q.claimOffset(offset) {
+				return offset, true
+			}
 		}
 		q.step = 0
 	}
 	return 0, false
+}
+
+func (q *requestedChunkQueue) claimOffset(offset int64) bool {
+	if q.claimed == nil {
+		return true
+	}
+	i := offset / q.chunkSize
+	mask := uint64(1) << uint(i%64)
+	if q.claimed[i/64]&mask != 0 {
+		return false
+	}
+	q.claimed[i/64] |= mask
+	return true
+}
+
+// Called before workers start. Legacy queues retain their constant memory use.
+func (q *requestedChunkQueue) enablePriority(size, chunkSize int64) error {
+	if size <= 0 || chunkSize <= 0 || (size-1)/chunkSize+1 > playback.MaxChunks || len(q.ranges) != 3 || q.ranges[1] != 0 || q.ranges[0] != chunkSize || q.ranges[2] != (size-1)/chunkSize+1 {
+		return errors.New("priority requires a bounded whole-file queue")
+	}
+	q.fileSize, q.chunkSize = size, chunkSize
+	q.claimed = make([]uint64, (((size-1)/chunkSize+1)+63)/64)
+	return nil
+}
+
+func (q *requestedChunkQueue) prioritize(start, end int64) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.claimed == nil || start < 0 || start >= end || end > q.fileSize || start%q.chunkSize != 0 || end-start > 256*q.chunkSize {
+		return fmt.Errorf("invalid chunk priority window [%d,%d)", start, end)
+	}
+	q.priority = q.priority[:0]
+	log.Debugf("prioritizing playback bytes [%d,%d)", start, end)
+	for offset := start; offset < end; offset += q.chunkSize {
+		q.priority = append(q.priority, offset)
+	}
+	return nil
 }
 
 func (q *requestedChunkQueue) complete() {
@@ -97,6 +150,13 @@ func (c *Client) startSenderUnit(attempt *transferAttemptState, file *os.File, s
 	)
 	queue.compressed = compressed
 	queue.progress = progress
+	if c.peerRequiresPlayback {
+		if err := queue.enablePriority(size, models.TCP_BUFFER_SIZE/2); err != nil {
+			_ = file.Close()
+			attempt.report(err)
+			return
+		}
+	}
 	c.senderDataMu.Lock()
 	c.senderChunkQueue = queue
 	c.senderDataAttempt = attempt
