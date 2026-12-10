@@ -137,6 +137,9 @@ type Options struct {
 	ExtendedClipboard bool
 	NoUpdateCheck     bool
 	Transport         TransportMode `json:",omitempty"`
+	// Streaming selects the live stdin/stdout protocol used by SendStream and
+	// ReceiveStream. Live transfers do not use file preparation or reconnect.
+	Streaming bool `json:"-"`
 
 	// OutDir is the folder a receive writes into; empty means the working
 	// directory. Receive opens it once and resolves every receive read and
@@ -253,47 +256,48 @@ type Client struct {
 	dataAEAD               cipher.AEAD
 
 	// tcp connections
-	connectionsMu              sync.RWMutex
-	conn                       []*comm.Comm
-	baseRoomName               string
-	pakePassphrase             string
-	pakeInitiator              []byte
-	pakeResponder              []byte
-	pakeCurve                  string
-	pakeKeys                   pakekey.Keys
-	pakeConfirmationPending    bool
-	peerSAS                    bool
-	sasVerified                bool
-	sasPending                 bool
-	nextReconnectRoom          string
-	relayControlAddress        string
-	relayCapability            string
-	relayControlPeerToPeer     bool
-	reconnectRelayAddresses    []string
-	reconnectRelayMu           sync.Mutex
-	reconnectVersion           int
-	peerReconnectVersion       int
-	peerPerFileCompression     bool
-	peerInlineMetadata         bool
-	peerProgressiveHash        bool
-	peerChunkedFileInfo        bool
-	peerStagedTransport        bool
-	peerImplicitTailcatReady   bool
-	incomingFileManifest       *incomingFileManifest
+	connectionsMu               sync.RWMutex
+	conn                        []*comm.Comm
+	baseRoomName                string
+	pakePassphrase              string
+	pakeInitiator               []byte
+	pakeResponder               []byte
+	pakeCurve                   string
+	pakeKeys                    pakekey.Keys
+	pakeConfirmationPending     bool
+	peerSAS                     bool
+	sasVerified                 bool
+	sasPending                  bool
+	nextReconnectRoom           string
+	relayControlAddress         string
+	relayCapability             string
+	relayControlPeerToPeer      bool
+	reconnectRelayAddresses     []string
+	reconnectRelayMu            sync.Mutex
+	reconnectVersion            int
+	peerReconnectVersion        int
+	peerPerFileCompression      bool
+	peerInlineMetadata          bool
+	peerProgressiveHash         bool
+	peerChunkedFileInfo         bool
+	peerStagedTransport         bool
+	peerImplicitTailcatReady    bool
+	incomingFileManifest        *incomingFileManifest
 	tailcat                     tailcatClientState
 	quic                        quicClientState
+	live                        *liveStreamState
 	quicFallbackTimeoutOverride time.Duration
 	quicDial                    func(context.Context, []string, string, time.Duration) (*quictransport.Session, error)
 	transportSelectionReceived  bool
-	selectedDataTransport      atomic.Int32
-	senderRouteReady           chan struct{}
-	filesReady                 chan struct{}
-	filesReadyErr              error
-	filesReadyOnce             sync.Once
-	senderRouteReadyOnce       sync.Once
-	externalIPReady            chan struct{}
-	externalIPReadyOnce        sync.Once
-	transferStarted            atomic.Bool
+	selectedDataTransport       atomic.Int32
+	senderRouteReady            chan struct{}
+	filesReady                  chan struct{}
+	filesReadyErr               error
+	filesReadyOnce              sync.Once
+	senderRouteReadyOnce        sync.Once
+	externalIPReady             chan struct{}
+	externalIPReadyOnce         sync.Once
+	transferStarted             atomic.Bool
 	// localRelayPort is the control port of the ephemeral local relay started by
 	// setupLocalRelay(). It is captured before any goroutines that might
 	// overwrite c.Options.RelayPorts are launched.
@@ -461,7 +465,23 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	if !c.Options.IsSender && c.Options.Transport != TransportAuto {
 		return nil, errors.New("transport selection is sender-only")
 	}
+	if c.Options.Streaming {
+		if c.Options.Transport == TransportDERP || c.Options.OnlyLocal || c.Options.Ask || c.Options.SendingText || c.Options.ZipFolder || c.Options.ShowQrCode {
+			return nil, errors.New("live streaming supports auto, quic or relay; file, --ask, --local, --qrcode and derp modes are not supported")
+		}
+		// A live source has one owner and cannot be replayed across competing
+		// local/public routes. LAN QUIC addresses still travel over rendezvous.
+		c.Options.DisableLocal = true
+		c.Options.NoMultiplexing = true
+		c.Options.NoCompress = true
+		c.Options.Stdout = false // the live writer owns stdout, not file cleanup
+		c.Options.DisableClipboard = true
+		log.SetOutput(termui.LoggerOutput(os.Stderr))
+	}
 	Debug(c.Options.Debug)
+	if c.Options.Streaming && c.Options.Quiet {
+		log.SetLevel("error")
+	}
 	if c.Options.Transport != TransportAuto && c.Options.OnlyLocal {
 		return nil, errors.New("--transport cannot be combined with --local unless it is auto")
 	}
@@ -472,7 +492,7 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	}
 
 	// redirect stderr to null if quiet mode is enabled
-	if c.Options.Quiet {
+	if c.Options.Quiet && !c.Options.Streaming {
 		devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 		if err == nil {
 			os.Stderr = devNull
@@ -487,6 +507,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	c.pakePassphrase = codeComponents.PAKEPassphrase
 	c.baseRoomName = c.Options.RoomName
 	c.reconnectVersion = ReconnectVersion
+	if c.Options.Streaming {
+		c.reconnectVersion = 0
+	}
 
 	c.conn = make([]*comm.Comm, 16)
 	c.filesReady = make(chan struct{})
@@ -747,6 +770,9 @@ func (c *Client) waitForExternalIP() {
 }
 
 func (c *Client) canRetryTransfer(err error, attempt int) bool {
+	if c.Options.Streaming {
+		return false
+	}
 	if err == nil || c.lifecycleSnapshot().Successful || c.sasPending {
 		return false
 	}
@@ -766,6 +792,9 @@ func (c *Client) canRetryTransfer(err error, attempt int) bool {
 }
 
 func (c *Client) closeAttempt() {
+	if c.live != nil {
+		c.live.closeIO()
+	}
 	for _, conn := range c.connectionsSnapshot() {
 		if conn != nil {
 			conn.Close()
@@ -1883,17 +1912,22 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
 // Send will send the specified file
 func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, totalNumberFolders int) (err error) {
 	defer func() { err = c.redactError(err) }()
+	if c.Options.Streaming && c.live == nil {
+		return errors.New("use SendStream for a live transfer")
+	}
 	go c.stop.done()
 	defer c.stop.Cancel()
 	defer c.closeTailcatBundle()
 	defer c.closeQUICSession()
 	var skipped int
-	warningContext := c.symlinkWarningContext(c.clientContext())
-	filesInfo, skipped, err = prepareSendSymlinks(warningContext, filesInfo)
-	if err != nil {
-		return err
+	if !c.Options.Streaming {
+		warningContext := c.symlinkWarningContext(c.clientContext())
+		filesInfo, skipped, err = prepareSendSymlinks(warningContext, filesInfo)
+		if err != nil {
+			return err
+		}
+		utils.ReportSkippedSymlinks(warningContext, skipped)
 	}
-	utils.ReportSkippedSymlinks(warningContext, skipped)
 	if skipped > 0 && len(filesInfo) == 0 && len(emptyFoldersToTransfer) == 0 {
 		fmt.Fprintln(c.symlinkWarningOutput(), "No supported files to transfer.")
 		c.updateLifecycle(func(state *transferLifecycle) { state.Successful = true })
@@ -1907,7 +1941,10 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 	c.startTailcatPreparation()
 	hashResult := make(chan error, 1)
 	go func() {
-		prepareErr := c.sendCollectFiles(filesInfo)
+		var prepareErr error
+		if !c.Options.Streaming {
+			prepareErr = c.sendCollectFiles(filesInfo)
+		}
 		c.finishFilePreparation(prepareErr)
 		hashResult <- prepareErr
 	}()
@@ -1919,7 +1956,7 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 		flags.WriteString("--pass " + shellQuote(c.Options.RelayPassword) + " ")
 	}
 	webURL := ""
-	if c.Options.Transport != TransportDERP {
+	if c.Options.Transport != TransportDERP && !c.Options.Streaming {
 		webURL = webReceiveURL(c.Options.WebOrigin, c.Options.SharedSecret)
 	}
 	clipboardNotice := ""
@@ -1933,7 +1970,13 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 		}
 	}
 	output, colorEnabled := termui.Output(os.Stderr)
-	fmt.Fprint(output, formatSendInstructions(c.Options.SharedSecret, flags.String(), webURL, clipboardNotice, colorEnabled))
+	if c.Options.Streaming {
+		if !c.Options.Quiet {
+			fmt.Fprintf(output, "Code: %s\nReceive live data with:\n  croc %sstream %s\n", c.Options.SharedSecret, flags.String(), shellQuote(c.Options.SharedSecret))
+		}
+	} else {
+		fmt.Fprint(output, formatSendInstructions(c.Options.SharedSecret, flags.String(), webURL, clipboardNotice, colorEnabled))
+	}
 	if c.Options.ShowQrCode && webURL != "" {
 		showReceiveCommandQrCode(webURL)
 	}
@@ -2131,15 +2174,20 @@ func (c *Client) discoverReceivePeers() (discoveries []peerdiscovery.Discovered)
 // Receive will receive a file
 func (c *Client) Receive() (err error) {
 	defer func() { err = c.redactError(err) }()
+	if c.Options.Streaming && c.live == nil {
+		return errors.New("use ReceiveStream for a live transfer")
+	}
 	go c.stop.done()
 	defer c.stop.Cancel()
 	defer c.closeTailcatBundle()
 	defer c.closeQUICSession()
 	defer c.clearReceiveStatus()
-	if _, err = c.receiveFilesystem(); err != nil {
-		return err
+	if !c.Options.Streaming {
+		if _, err = c.receiveFilesystem(); err != nil {
+			return err
+		}
+		defer c.closeReceiveFilesystem()
 	}
-	defer c.closeReceiveFilesystem()
 	// recipient will look for peers first
 	// and continue if it doesn't find any within 100 ms
 	usingLocal := false
@@ -2357,7 +2405,7 @@ func (c *Client) Receive() (err error) {
 		}
 		return c.receiverReconnectRelayAttempt(attempt)
 	})
-	if err == nil {
+	if err == nil && !c.Options.Streaming {
 		if c.numberOfTransferredFiles+len(c.EmptyFoldersToTransfer) == 0 {
 			output, colorEnabled := termui.Output(os.Stderr)
 			var summaryOutput io.Writer = output
@@ -2366,7 +2414,7 @@ func (c *Client) Receive() (err error) {
 			}
 			fmt.Fprint(summaryOutput, formatNoTransferSummary(c.FilesToTransfer, c.numberOfUnchangedFiles, colorEnabled))
 		}
-	} else if !isTransferDisconnectError(err) {
+	} else if err != nil && !isTransferDisconnectError(err) {
 		c.SendError()
 	}
 	return
@@ -2386,6 +2434,10 @@ func (c *Client) transfer() (err error) {
 		tailcat:        tailcatAttemptState{setupDone: make(chan struct{})},
 		bundleReceived: make(chan *bundleReceiveUnit, 1),
 		sasDecisions:   make(chan sasDecision, 1),
+	}
+	if c.live != nil {
+		stopIO := context.AfterFunc(attemptContext, c.live.closeIO)
+		defer stopIO()
 	}
 	defer attempt.sas.close()
 	attempt.bundles.attempt = attempt
@@ -2487,6 +2539,12 @@ controlLoop:
 				break controlLoop
 			}
 			continue
+		case result := <-c.liveResults():
+			done, err = c.processLiveResult(result)
+			if err != nil || done {
+				break controlLoop
+			}
+			continue
 		case <-attempt.ctx.Done():
 			err = context.Cause(attempt.ctx)
 			break controlLoop
@@ -2559,7 +2617,7 @@ controlLoop:
 		}
 	}
 
-	if state.Successful && !c.Options.IsSender {
+	if state.Successful && !c.Options.IsSender && !c.Options.Streaming {
 		if extractErr := c.extractReceivedArchives(); extractErr != nil {
 			c.updateLifecycle(func(state *transferLifecycle) { state.Successful = false })
 			err = extractErr
@@ -2694,6 +2752,9 @@ func (c *Client) processMessageFileInfo(m message.Message) (done bool, err error
 }
 
 func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error) {
+	if err := rejectLiveFileManifest(senderInfo); err != nil {
+		return true, err
+	}
 	if c.lifecycleSnapshot().FileInfoTransferred {
 		return true, errors.New("file metadata was already finalized")
 	}
@@ -2917,6 +2978,9 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 		return incompatiblePakeVersionError{got: m.Version}
 	}
 	c.peerSAS = supportsFeature(m.Features, sas.Feature)
+	if err := c.validateLivePeer(m.Features); err != nil {
+		return err
+	}
 	c.tailcat.peerCapable = supportsFeature(m.Features, tailcatFeature)
 	c.tailcat.peerRequired = supportsFeature(m.Features, tailcatRequiredFeature)
 	c.quic.peerCapable = supportsFeature(m.Features, quicTransportFeature)
@@ -3068,6 +3132,9 @@ func (c *Client) processMessagePakeConfirm(m message.Message, attempt *transferA
 
 func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err error) {
 	limit := min(len(c.Options.RelayPorts), 8)
+	if c.Options.Streaming {
+		limit = min(limit, 1)
+	}
 	indices := make([]int, limit)
 	for i := range indices {
 		indices[i] = i
@@ -3214,7 +3281,12 @@ func (c *Client) processExternalIP(m message.Message) (done bool, err error) {
 }
 
 func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (done bool, err error) {
-	m, err := message.Decode(c.Key, payload)
+	var m message.Message
+	if c.Options.Streaming {
+		m, err = message.DecodeWithLimit(c.Key, payload, liveControlJSONLimit)
+	} else {
+		m, err = message.Decode(c.Key, payload)
+	}
 	if err != nil {
 		err = fmt.Errorf("problem with decoding: %w", err)
 		log.Debug(err)
@@ -3242,7 +3314,15 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 			return false, errors.New("legacy transfer message during active bundle")
 		}
 	}
+	if c.Options.Streaming && !liveControlAllowed(m.Type) {
+		return true, fmt.Errorf("message %q is not valid during a live stream", m.Type)
+	}
 	switch m.Type {
+	case message.TypeStreamOffer, message.TypeStreamReady, message.TypeStreamDone, message.TypeStreamClosed:
+		done, err = c.processLiveControl(m, attempt)
+		if done || err != nil {
+			return done, err
+		}
 	case message.TypeSASInit, message.TypeSASReveal, message.TypeSASResult:
 		err = c.processSASMessage(m, attempt)
 	case message.TypeBundleRequest, message.TypeBundleOffer, message.TypeBundleReady, message.TypeBundleDone, message.TypeBundleClosed:
@@ -3280,7 +3360,11 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		// c.spinner.Stop()
 		log.Trace("Peer initiates interruption of my loops and goroutines")
 		c.stop.Cancel()
-		fmt.Print("\r")
+		if c.Options.Streaming {
+			fmt.Fprint(os.Stderr, "\r")
+		} else {
+			fmt.Print("\r")
+		}
 		err = fmt.Errorf("peer error: %s", m.Message)
 		return true, err
 	case message.TypeFileInfo:
@@ -3780,6 +3864,9 @@ func (c *Client) fmtPrintUpdate() {
 }
 
 func (c *Client) updateState(attempt *transferAttemptState) (err error) {
+	if c.Options.Streaming {
+		return c.updateLiveState(attempt)
+	}
 	err = c.updateIfSenderChannelSecured()
 	if err != nil {
 		return

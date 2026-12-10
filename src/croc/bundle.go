@@ -165,7 +165,14 @@ func (c *Client) startReceiveData(index int, connection *comm.Comm, attempt *tra
 	}
 	attempt.dataWorkers.Add(1)
 	attempt.dataMu.Unlock()
-	go func() { defer attempt.dataWorkers.Done(); c.receiveData(index, connection, attempt) }()
+	go func() {
+		defer attempt.dataWorkers.Done()
+		if c.Options.Streaming {
+			c.receiveLiveData(index, connection, attempt)
+		} else {
+			c.receiveData(index, connection, attempt)
+		}
+	}()
 }
 
 func (c *Client) finishTransferAttempt(attempt *transferAttemptState) error {

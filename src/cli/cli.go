@@ -80,6 +80,12 @@ func newApp() *cli.App {
    Receive a file using code:
       croc secret-code
 
+   Send stdin live:
+      ffmpeg ... -f mpegts - | croc stream
+
+   Receive a live stream:
+      croc stream secret-code | ffplay -
+
    Store files for later download:
       croc store --downloads 3 --expiration 3d file.txt
 
@@ -89,6 +95,7 @@ func newApp() *cli.App {
    Join a shared terminal:
       CROC_SECRET=six-word-invitation croc ssh`
 	app.Commands = []*cli.Command{
+		streamCommand(),
 		{
 			Name:        "send",
 			Usage:       "send file(s), or folder (see options with croc send -h)",

@@ -46,13 +46,13 @@ type quicPendingResult struct {
 }
 
 type quicAttemptState struct {
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	ready   chan struct{}
-	once    sync.Once
-	result  quicPendingResult
-	closed  bool
-	taken   bool
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	ready  chan struct{}
+	once   sync.Once
+	result quicPendingResult
+	closed bool
+	taken  bool
 }
 
 func (a *transferAttemptState) beginQUICDial(parent context.Context) (context.Context, context.CancelFunc) {
@@ -291,7 +291,7 @@ func (c *Client) sendQUICOfferWithStreams(addrs []string, fingerprint string, st
 }
 
 func (c *Client) installQUICSession(session *quictransport.Session, listener *quictransport.Listener, conns []net.Conn, attempt *transferAttemptState) error {
-	if session == nil || len(conns) == 0 {
+	if session == nil || len(conns) == 0 || (c.Options.Streaming && len(conns) != 1) {
 		closeNetConns(conns)
 		if session != nil {
 			_ = session.Close()
@@ -299,7 +299,7 @@ func (c *Client) installQUICSession(session *quictransport.Session, listener *qu
 		if listener != nil {
 			_ = listener.Close()
 		}
-		return errors.New("cannot install empty QUIC session")
+		return errors.New("cannot install QUIC session: expected data connections (exactly one for a live stream)")
 	}
 	c.closeQUICSession()
 	c.quic.sessionMu.Lock()
