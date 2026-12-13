@@ -58,7 +58,11 @@ func main() {
 	}
 	utils.RemoveMarkedFiles()
 	if err != nil && !errors.Is(err, context.Canceled) {
-		fmt.Println(err)
+		if _, ok := errors.AsType[*cli.StreamError](err); ok {
+			fmt.Fprintln(os.Stderr, err)
+		} else {
+			fmt.Println(err)
+		}
 		os.Exit(1)
 	}
 }
