@@ -42,6 +42,7 @@ const (
 	TypePAKEConfirm      Type = "pake-confirm"
 	TypeTailcatOffer     Type = "tailcat-offer"
 	TypeTailcatStatus    Type = "tailcat-status"
+	TypeQUICOffer        Type = "quic-offer"
 	TypeTransportSelect  Type = "transport-select"
 	TypeExternalIP       Type = "externalip"
 	TypeFinished         Type = "finished"
@@ -66,6 +67,13 @@ const (
 // SSH terminal. Relays may use this fixed marker for aggregate telemetry; it
 // contains no invitation, room, role, or terminal data.
 const FeatureSSHRendezvous = "ssh-rendezvous-v1"
+
+// QUICOffer carries the sender's QUIC listening addresses and pinned TLS
+// certificate SHA-256 fingerprint over the PAKE-encrypted control channel.
+type QUICOffer struct {
+	Addrs       []string `json:"addrs"`
+	Fingerprint string   `json:"fingerprint"`
+}
 
 // Message is the possible payload for messaging
 type Message struct {

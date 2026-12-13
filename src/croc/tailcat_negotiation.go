@@ -189,6 +189,15 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
 	if !c.Options.IsSender {
 		c.setReceiveStatus(receiveStatusOpeningTransferChannels)
 	}
+	if c.Options.IsSender && c.shouldUseQUIC() {
+		return c.activateQUICSender(attempt)
+	}
+	if !c.Options.IsSender && c.shouldUseQUIC() {
+		return nil
+	}
+	if c.Options.IsSender && (c.Options.Transport == TransportAuto || c.Options.Transport == TransportQUIC) && !c.quic.peerCapable {
+		log.Debug("transport selected: relay (reason: peer does not support quic-transport-v1)")
+	}
 	localTailcat := c.localTailcatSupported()
 	if !c.Options.IsSender && c.peerRequiresTailcat() && !localTailcat {
 		return fmt.Errorf("peer requires Tailcat, but Tailcat is disabled or unavailable locally")
@@ -212,6 +221,20 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
 
 func (c *Client) pakeFeatures() []string {
 	features := []string{sas.Feature, inlinePeerMetadataFeature, progressiveFileHashFeature, chunkedFileInfoFeature, stagedTransportFeature, implicitTailcatReadyFeature, bundle.Feature, bundle.NativeFeature}
+	features = append(features, liveStreamFeature)
+	features = append(features, playbackFeature)
+	if c.Options.Play {
+		features = append(features, playbackRequiredFeature)
+	}
+	if c.Options.Streaming {
+		features = append(features, liveStreamRequiredFeature)
+	}
+	if c.localQUICSupported() {
+		features = append(features, quicTransportFeature)
+		if c.Options.IsSender && c.Options.Transport == TransportQUIC {
+			features = append(features, quicRequiredFeature)
+		}
+	}
 	if !c.localTailcatSupported() {
 		return features
 	}
@@ -223,7 +246,10 @@ func (c *Client) pakeFeatures() []string {
 }
 
 func (c *Client) localTailcatSupported() bool {
-	if c.Options.Transport == TransportRelay || c.Options.OnlyLocal || !c.dataTransport().Available() {
+	if c.Options.Streaming {
+		return false
+	}
+	if c.Options.Transport == TransportRelay || c.Options.Transport == TransportQUIC || c.Options.OnlyLocal || !c.dataTransport().Available() {
 		return false
 	}
 	if !c.Options.IsSender || c.Options.Transport == TransportDERP {
@@ -715,7 +741,7 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
 	if c.Options.IsSender {
 		return errors.New("sender rejected a transport selection from the receiver")
 	}
-	if !c.tailcat.peerCapable {
+	if !c.tailcat.peerCapable && !c.quic.peerCapable {
 		return errors.New("transport selection received without negotiated Tailcat support")
 	}
 	if c.transportSelectionReceived {
@@ -724,6 +750,8 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
 	c.transportSelectionReceived = true
 
 	switch TransportMode(m.Message) {
+	case TransportQUIC:
+		return c.selectQUICTransportReceiver(attempt)
 	case TransportDERP:
 		bundle, cancel := attempt.takeTailcatPending()
 		if bundle == nil && c.peerImplicitTailcatReady {
@@ -748,10 +776,15 @@ func (c *Client) processTransportSelect(m message.Message, attempt *transferAtte
 		}
 		return c.finishDataTransportActivation()
 	case TransportRelay:
+		if c.quic.peerCapable && !c.quic.peerRequired {
+			log.Debug("transport selected: relay (reason: sender fell back from QUIC)")
+			attempt.closeQUICPending()
+			return c.activateRelayDataChannels(attempt)
+		}
 		if !c.tailcatFallbackAllowed() {
 			return errors.New("peer selected relay when Tailcat fallback is not allowed")
 		}
-		log.Debug("selected croc relay data transport after Tailcat fallback")
+		log.Debug("transport selected: relay (reason: Tailcat fallback)")
 		if c.peerStagedTransport && c.relayStandbyIsReady() {
 			return c.commitStagedRelayReceiver(attempt)
 		}

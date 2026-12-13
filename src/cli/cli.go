@@ -80,6 +80,15 @@ func newApp() *cli.App {
    Receive a file using code:
       croc secret-code
 
+   Play a file while receiving:
+      croc receive --play secret-code
+
+   Send stdin live:
+      ffmpeg ... -f mpegts - | croc stream
+
+   Receive a live stream:
+      croc stream secret-code | ffplay -
+
    Store files for later download:
       croc store --downloads 3 --expiration 3d file.txt
 
@@ -89,6 +98,8 @@ func newApp() *cli.App {
    Join a shared terminal:
       CROC_SECRET=six-word-invitation croc ssh`
 	app.Commands = []*cli.Command{
+		streamCommand(),
+		receiveCommand(),
 		{
 			Name:        "send",
 			Usage:       "send file(s), or folder (see options with croc send -h)",
@@ -98,7 +109,7 @@ func newApp() *cli.App {
 				&cli.BoolFlag{Name: "zip", Usage: "zip folder before sending"},
 				&cli.StringFlag{Name: "code", Aliases: []string{"c"}, Usage: "codephrase used to connect to relay (at least 6 characters)"},
 				&cli.BoolFlag{Name: "letters", Usage: "generate three groups of eight random lowercase letters when no code is supplied"},
-				&cli.StringFlag{Name: "transport", Value: string(croc.TransportAuto), Usage: "sender file data transport (auto, derp, relay)"},
+				&cli.StringFlag{Name: "transport", Value: string(croc.TransportAuto), Usage: "sender file data transport (auto, derp, quic, relay)"},
 				&cli.StringFlag{Name: "hash", Value: "xxhash", Usage: "hash algorithm (xxhash, imohash, md5, highway)"},
 				&cli.StringFlag{Name: "text", Aliases: []string{"t"}, Usage: "send some text"},
 				&cli.BoolFlag{Name: "no-local", Usage: "disable local relay when sending"},
@@ -1046,6 +1057,10 @@ func applyRememberedReceiveOptions(c *cli.Context, options *croc.Options, rememb
 }
 
 func receive(c *cli.Context) (err error) {
+	play := c.Bool("play")
+	if play && c.Bool("remember") {
+		return errors.New("--play does not support --remember")
+	}
 	rememberedConfigFile, _ := getReceiveConfigFile(false)
 	finishVersionCheck := startTransferVersionCheck(c, rememberedConfigFile)
 	defer finishVersionCheck()
@@ -1053,12 +1068,16 @@ func receive(c *cli.Context) (err error) {
 	comm.Socks5Proxy = c.String("socks5")
 	comm.HttpProxy = c.String("connect")
 	if storedToken := strings.TrimSpace(os.Getenv("CROC_STORE_TOKEN")); storedToken != "" {
+		if play {
+			return errors.New("--play does not support stored transfers")
+		}
 		setDebugLevel(c)
 		return receiveStored(c, storedToken)
 	}
 	crocOptions := croc.Options{
 		SharedSecret:      c.String("code"),
 		IsSender:          false,
+		Play:              play,
 		Debug:             c.Bool("debug"),
 		NoPrompt:          c.Bool("yes"),
 		RelayAddress:      c.String("relay"),
@@ -1099,6 +1118,9 @@ func receive(c *cli.Context) (err error) {
 		crocOptions.SharedSecret = strings.Join(phrase, "-")
 	}
 	if storeclient.IsStoredValue(crocOptions.SharedSecret) {
+		if play {
+			return errors.New("--play does not support stored transfers")
+		}
 		setDebugLevel(c)
 		if runtime.GOOS != "windows" && !utils.Exists(getClassicConfigFile(true)) {
 			fmt.Print(`For security, stored-transfer links are not accepted as command-line
@@ -1124,7 +1146,7 @@ Run croc with no argument and paste the link at the prompt, or use:
 		return
 	}
 	b, errOpen := os.ReadFile(configFile)
-	if errOpen == nil && !doRemember {
+	if errOpen == nil && !doRemember && !play {
 		var rememberedOptions croc.Options
 		err = json.Unmarshal(b, &rememberedOptions)
 		if err != nil {
@@ -1154,6 +1176,9 @@ Run croc with no argument and paste the link at the prompt, or use:
 		}
 	}
 	if storeclient.IsStoredValue(crocOptions.SharedSecret) {
+		if play {
+			return errors.New("--play does not support stored transfers")
+		}
 		return receiveStored(c, crocOptions.SharedSecret)
 	}
 	if publicRelayMode {
@@ -1161,7 +1186,9 @@ Run croc with no argument and paste the link at the prompt, or use:
 			return fmt.Errorf("could not select public relay: %w", err)
 		}
 	}
-	if c.String("out") != "" {
+	if play {
+		crocOptions.OutDir = c.String("out")
+	} else if c.String("out") != "" {
 		if err = os.Chdir(c.String("out")); err != nil {
 			return err
 		}
@@ -1199,6 +1226,9 @@ Run croc with no argument and paste the link at the prompt, or use:
 		log.Debugf("wrote %s", configFile)
 	}
 
+	if play {
+		return cr.ReceiveAndPlay(c.Context)
+	}
 	err = cr.Receive()
 	return
 }

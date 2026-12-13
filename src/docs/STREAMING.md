@@ -10,15 +10,21 @@ not concurrency-safe; callers own deadlines, cancellation and transport closure.
 
 `croc.FileInfo.Streaming` is JSON `st,omitempty` (absent means false). Live input
 has unknown final `Size`/`Hash`; FIN determines completion. T3.1 adds this field
-and codec. T3.2 implements CLI, capability negotiation and live receive dispatch.
-Integration **must** negotiate `stream-v1` over the authenticated PAKE channel
-and reject unsupported peers, never interpreting a stream as a zero-byte file.
-The capability is not advertised yet; ordinary file metadata stays unchanged.
+and codec. T3.2 adds `croc stream`, capability negotiation and live dispatch.
+Native clients advertise `stream-v1`; live commands additionally require
+`stream-required-v1` at both peers. File/live mode mismatch and unsupported peers
+are rejected during PAKE setup. Stream metadata travels in `stream-offer`, never
+through the ordinary zero-byte-file path. See [CLI and manual checks](STREAMING_CLI.md).
 
 ## Wire format
 
 Integers are unsigned, big endian. Each unidirectional stream uses one dedicated
 reliable transport stream, without additional `comm` framing.
+
+T3.2 first consumes relay/QUIC `comm` readiness pings (`{1}`), then one
+`comm` message containing the exact ASCII marker `croc-stream-data-v1`.
+After that marker, the dedicated data connection carries only the raw codec
+below. No file-data reader or further `comm` decoder may read that connection.
 
 | Part | Layout |
 | --- | --- |
@@ -101,6 +107,23 @@ requires fresh transfer keys and authenticated transfer identity at integration.
 
 Only close the writer after source EOF. On source error/cancellation, abort the
 transport, so the receiver sees an incomplete stream instead of a valid FIN.
+
+T3.2 control messages use `Version=1` and PAKE-encrypted JSON in `Message.Bytes`:
+
+| Message | Direction and payload |
+| --- | --- |
+| `stream-offer` | Sender to receiver: `{id: base64(16-byte TransferID), file: FileInfo}`; `file` is encrypted streaming `stdin`, remote folder `.`, unknown size/hash and no compression |
+| `stream-ready` | Receiver to sender: `{id}`; confirms key context and permission to start data |
+| `stream-done` | Receiver to sender: `{id, bytes}`; emitted only after authenticated FIN, successful output writes and successful output close/flush |
+| `stream-closed` | Sender to receiver: `{id, bytes}`; emitted after local source EOF/FIN and matching receiver count |
+
+`id` is decoded to raw bytes before derivation; byte counts are unsigned plaintext
+counts. There is one live stream per client/session, so repeated offers, ready or
+done messages and wrong IDs are rejected. Only the final completion exchange
+marks success; source errors, missing FIN and disconnects fail without replaying
+stdin. `SendStream`/`ReceiveStream` own their closeable I/O endpoints so context
+cancellation can unblock the workers. A partial stream may already be visible
+at the receiving application when an error occurs.
 
 ## Acceptance checks
 

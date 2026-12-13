@@ -21,6 +21,9 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
 	if _, done := c.FilesHasFinished[index]; done || file.declined || file.skipReason != nil {
 		return receiveDecision{}, nil
 	}
+	if handled, err := c.verifyPlaybackFile(index); handled || err != nil {
+		return receiveDecision{}, err
+	}
 	if c.progressiveHashActive() && !file.Prepared {
 		return receiveDecision{pending: true}, nil
 	}
@@ -42,7 +45,7 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
 		_, retained = c.bundleCommitted[c.bundles.identities[index]]
 	}
 	matches := false
-	if exists && file.Size > 0 && file.Symlink == "" && stat.Mode().IsRegular() && stat.Size() == file.Size {
+	if !c.Options.Play && exists && file.Size > 0 && file.Symlink == "" && stat.Mode().IsRegular() && stat.Size() == file.Size {
 		hash, err := c.hashReceiveFile(c.clientContext(), destination, c.Options.HashAlgorithm, receiveFileHash)
 		if err != nil {
 			return receiveDecision{}, fmt.Errorf("hash existing destination %q: %w", destination, err)
@@ -101,6 +104,9 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
 		return receiveDecision{requested: true, fresh: true}, nil
 	}
 	if exists && !textArtifact && !c.Options.Overwrite && !c.Options.Rename && !c.receiveChoices[index] {
+		if c.Options.Play {
+			return receiveDecision{}, fmt.Errorf("playback destination %q exists; choose a fresh --out directory, --rename or --overwrite", destination)
+		}
 		accepted, err := c.askReceiveOverwrite(c.clientContext(), root, file, file.Size > 0 && file.Symlink == "" && stat.Mode().IsRegular())
 		if err != nil {
 			return receiveDecision{}, err
