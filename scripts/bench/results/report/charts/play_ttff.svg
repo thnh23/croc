@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 380" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<rect width="640" height="380" fill="white"/>
+<text x="70" y="28" font-size="16" font-weight="600" fill="#222">receive --play: time to first 1 MiB</text>
+<line x1="70" x2="470" y1="325.0" y2="325.0" stroke="#e5e5e5"/>
+<text x="62" y="329.0" text-anchor="end" fill="#555">0</text>
+<line x1="70" x2="470" y1="270.0" y2="270.0" stroke="#e5e5e5"/>
+<text x="62" y="274.0" text-anchor="end" fill="#555">4000</text>
+<line x1="70" x2="470" y1="215.0" y2="215.0" stroke="#e5e5e5"/>
+<text x="62" y="219.0" text-anchor="end" fill="#555">8000</text>
+<line x1="70" x2="470" y1="160.0" y2="160.0" stroke="#e5e5e5"/>
+<text x="62" y="164.0" text-anchor="end" fill="#555">12000</text>
+<line x1="70" x2="470" y1="105.0" y2="105.0" stroke="#e5e5e5"/>
+<text x="62" y="109.0" text-anchor="end" fill="#555">16000</text>
+<line x1="70" x2="470" y1="50.0" y2="50.0" stroke="#e5e5e5"/>
+<text x="62" y="54.0" text-anchor="end" fill="#555">20000</text>
+<text x="70.0" y="345" text-anchor="middle" fill="#555">0%</text>
+<text x="150.0" y="345" text-anchor="middle" fill="#555">1%</text>
+<text x="310.0" y="345" text-anchor="middle" fill="#555">3%</text>
+<text x="470.0" y="345" text-anchor="middle" fill="#555">5%</text>
+<line x1="70" x2="470" y1="325" y2="325" stroke="#999"/>
+<text x="270.0" y="370" text-anchor="middle" fill="#333">packet loss per direction</text>
+<text transform="translate(18 187.5) rotate(-90)" text-anchor="middle" fill="#333">ms (lower is better)</text>
+<polyline fill="none" stroke="#E8871E" stroke-width="2.5" points="70.0,318.3 150.0,314.6 310.0,297.1 470.0,301.3"/>
+<circle cx="70.0" cy="318.3" r="3.5" fill="#E8871E"/>
+<circle cx="150.0" cy="314.6" r="3.5" fill="#E8871E"/>
+<circle cx="310.0" cy="297.1" r="3.5" fill="#E8871E"/>
+<circle cx="470.0" cy="301.3" r="3.5" fill="#E8871E"/>
+<line x1="485" x2="515" y1="60" y2="60" stroke="#E8871E" stroke-width="2.5"/>
+<text x="522" y="64" fill="#333">TCP relay, RTT 20 ms</text>
+<polyline fill="none" stroke="#1F5F7A" stroke-width="2.5" points="70.0,318.7 150.0,316.6 310.0,303.8 470.0,281.7"/>
+<circle cx="70.0" cy="318.7" r="3.5" fill="#1F5F7A"/>
+<circle cx="150.0" cy="316.6" r="3.5" fill="#1F5F7A"/>
+<circle cx="310.0" cy="303.8" r="3.5" fill="#1F5F7A"/>
+<circle cx="470.0" cy="281.7" r="3.5" fill="#1F5F7A"/>
+<line x1="485" x2="515" y1="82" y2="82" stroke="#1F5F7A" stroke-width="2.5"/>
+<text x="522" y="86" fill="#333">QUIC, RTT 20 ms</text>
+<polyline fill="none" stroke="#E8871E" stroke-width="2.5" stroke-dasharray="6 4" points="70.0,304.5 150.0,289.3 310.0,274.5 470.0,261.8"/>
+<circle cx="70.0" cy="304.5" r="3.5" fill="#E8871E"/>
+<circle cx="150.0" cy="289.3" r="3.5" fill="#E8871E"/>
+<circle cx="310.0" cy="274.5" r="3.5" fill="#E8871E"/>
+<circle cx="470.0" cy="261.8" r="3.5" fill="#E8871E"/>
+<line x1="485" x2="515" y1="104" y2="104" stroke="#E8871E" stroke-width="2.5" stroke-dasharray="6 4"/>
+<text x="522" y="108" fill="#333">TCP relay, RTT 100 ms</text>
+<polyline fill="none" stroke="#1F5F7A" stroke-width="2.5" stroke-dasharray="6 4" points="70.0,305.1 150.0,281.4 310.0,194.3 470.0,170.7"/>
+<circle cx="70.0" cy="305.1" r="3.5" fill="#1F5F7A"/>
+<circle cx="150.0" cy="281.4" r="3.5" fill="#1F5F7A"/>
+<circle cx="310.0" cy="194.3" r="3.5" fill="#1F5F7A"/>
+<circle cx="470.0" cy="170.7" r="3.5" fill="#1F5F7A"/>
+<line x1="485" x2="515" y1="126" y2="126" stroke="#1F5F7A" stroke-width="2.5" stroke-dasharray="6 4"/>
+<text x="522" y="130" fill="#333">QUIC, RTT 100 ms</text>
+</svg>
