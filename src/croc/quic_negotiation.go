@@ -392,7 +392,7 @@ func (c *Client) activateQUICSender(attempt *transferAttemptState) error {
 	}
 
 	conns := make([]net.Conn, 0, streamCount)
-	for i := 0; i < streamCount; i++ {
+	for i := range streamCount {
 		st, err := sess.OpenStream(setupCtx)
 		if err != nil {
 			closeNetConns(conns)

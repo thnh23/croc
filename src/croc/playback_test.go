@@ -217,9 +217,7 @@ func TestPlaybackConcurrentPriorityWorkers(t *testing.T) {
 	var mu sync.Mutex
 	var workers sync.WaitGroup
 	for range 8 {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
+		workers.Go(func() {
 			for {
 				off, ok := q.claim()
 				if !ok {
@@ -230,7 +228,7 @@ func TestPlaybackConcurrentPriorityWorkers(t *testing.T) {
 				mu.Unlock()
 				q.complete()
 			}
-		}()
+		})
 	}
 	workers.Wait()
 	for i, count := range counts {

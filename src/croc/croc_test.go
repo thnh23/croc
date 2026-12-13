@@ -3492,7 +3492,7 @@ func TestQUICFolderManySmallFilesTransfer(t *testing.T) {
 	}
 
 	expected := make(map[string][]byte)
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		rel := fmt.Sprintf("file-%02d.txt", i)
 		if i%3 == 0 {
 			rel = filepath.Join("sub", fmt.Sprintf("nested-%02d.txt", i))
