@@ -1,0 +1,4 @@
+.build/
+results/*/
+!results/report/
+__pycache__/
