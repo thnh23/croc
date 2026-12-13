@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	// DefaultDialTimeout là thời gian tối đa Dial chờ một kết nối QUIC khi
+	// timeout truyền vào không dương. Hết thời gian này croc chuyển về relay TCP.
 	DefaultDialTimeout = 3 * time.Second
 
 	udpSocketBufferSize = 4 * 1024 * 1024
@@ -22,13 +24,19 @@ func configureUDPBuffers(conn *net.UDPConn) {
 	_ = conn.SetWriteBuffer(udpSocketBufferSize)
 }
 
+// Session là một kết nối QUIC đã xác thực giữa hai peer croc. Mỗi stream mở
+// trên Session được trả về dưới dạng net.Conn để dùng lại comm.New và luồng
+// sendData/receiveData sẵn có. Session do Dial tạo sở hữu UDP socket của nó;
+// Session do Listener.Accept tạo dùng chung socket của Listener.
 type Session struct {
 	conn      *quic.Conn
 	transport *quic.Transport
 	udpConn   *net.UDPConn
 	closeOnce sync.Once
 }
-	
+
+// OpenStream mở một stream hai chiều mới và chờ đến khi peer cho phép mở
+// thêm stream hoặc ctx bị hủy.
 func (s *Session) OpenStream(ctx context.Context) (net.Conn, error) {
 	st, err := s.conn.OpenStreamSync(ctx)
 	if err != nil {
@@ -37,6 +45,8 @@ func (s *Session) OpenStream(ctx context.Context) (net.Conn, error) {
 	return WrapStream(st, s.conn), nil
 }
 
+// AcceptStream chờ stream tiếp theo do peer mở. Peer chỉ thấy stream sau khi
+// bên mở đã ghi ít nhất một byte.
 func (s *Session) AcceptStream(ctx context.Context) (net.Conn, error) {
 	st, err := s.conn.AcceptStream(ctx)
 	if err != nil {
@@ -45,10 +55,13 @@ func (s *Session) AcceptStream(ctx context.Context) (net.Conn, error) {
 	return WrapStream(st, s.conn), nil
 }
 
+// RemoteAddr trả về địa chỉ UDP của peer.
 func (s *Session) RemoteAddr() net.Addr {
 	return s.conn.RemoteAddr()
 }
 
+// Close đóng kết nối QUIC rồi đến UDP socket mà Session sở hữu. Gọi nhiều lần
+// là an toàn; chỉ lỗi của lần đầu được trả về.
 func (s *Session) Close() error {
 	var firstErr error
 	s.closeOnce.Do(func() {
@@ -71,6 +84,8 @@ func (s *Session) Close() error {
 	return firstErr
 }
 
+// Listener nhận kết nối QUIC trên một UDP socket, xuất trình chứng chỉ TLS tự
+// ký tạm thời mà fingerprint của nó được gửi cho peer qua kênh PAKE.
 type Listener struct {
 	ln        *quic.Listener
 	transport *quic.Transport
@@ -78,6 +93,9 @@ type Listener struct {
 	closeOnce sync.Once
 }
 
+// Listen mở UDP socket tại listenAddr (ví dụ ":0"), sinh chứng chỉ tạm thời
+// và bắt đầu nhận kết nối QUIC. Giá trị trả về thứ hai là fingerprint SHA-256
+// (hex) của chứng chỉ; bên nhận phải truyền đúng giá trị này cho Dial.
 func Listen(listenAddr string) (*Listener, string, error) {
 	udpAddr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
@@ -111,10 +129,13 @@ func Listen(listenAddr string) (*Listener, string, error) {
 	return &Listener{ln: ln, transport: tr, udpConn: udpConn}, fingerprint, nil
 }
 
+// Addr trả về địa chỉ UDP cục bộ thật của Listener, kể cả cổng được cấp khi
+// listenAddr dùng cổng 0.
 func (l *Listener) Addr() net.Addr {
 	return l.udpConn.LocalAddr()
 }
 
+// Accept chờ kết nối QUIC tiếp theo đã qua bắt tay TLS.
 func (l *Listener) Accept(ctx context.Context) (*Session, error) {
 	conn, err := l.ln.Accept(ctx)
 	if err != nil {
@@ -123,6 +144,7 @@ func (l *Listener) Accept(ctx context.Context) (*Session, error) {
 	return &Session{conn: conn}, nil
 }
 
+// Close dừng nhận kết nối và đóng UDP socket. Gọi nhiều lần là an toàn.
 func (l *Listener) Close() error {
 	var firstErr error
 	l.closeOnce.Do(func() {
@@ -145,6 +167,12 @@ func (l *Listener) Close() error {
 	return firstErr
 }
 
+// Dial quay số song song tới mọi địa chỉ trong addrs (IP LAN, IP public…) từ
+// một UDP socket dùng chung và trả về kết nối đầu tiên bắt tay thành công;
+// các nhánh còn lại bị hủy. Chứng chỉ của peer phải có SHA-256 bằng
+// expectedFingerprint. Nếu không nhánh nào thành công trong timeout (mặc định
+// DefaultDialTimeout), Dial trả về lỗi gộp của mọi nhánh để croc chuyển về
+// relay TCP.
 func Dial(ctx context.Context, addrs []string, expectedFingerprint string, timeout time.Duration) (*Session, error) {
 	if len(addrs) == 0 {
 		return nil, errors.New("quictransport: no target addresses provided")
