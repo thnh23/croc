@@ -1,4 +1,5 @@
 .build/
 results/*/
 !results/report/
+!results/resources/
 __pycache__/
